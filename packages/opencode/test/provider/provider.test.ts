@@ -2282,3 +2282,274 @@ test("cloudflare-ai-gateway forwards config metadata options", async () => {
     },
   })
 })
+
+test("nano-gpt stays hidden without auth", async () => {
+  const prev = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response("unexpected", { status: 500 })
+  }) as unknown as typeof fetch
+
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+        }),
+      )
+    },
+  })
+
+  await Instance.provide({
+    directory: tmp.path,
+    init: async () => {
+      Env.remove("NANO_GPT_API_KEY")
+    },
+    fn: async () => {
+      const providers = await Provider.list()
+      expect(providers[ProviderID.make("nano-gpt")]).toBeUndefined()
+      expect(calls).toBe(0)
+    },
+  }).finally(() => {
+    globalThis.fetch = prev
+  })
+})
+
+test("nano-gpt keeps static models when discovery fails", async () => {
+  const prev = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response("down", { status: 503 })
+  }) as unknown as typeof fetch
+
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+        }),
+      )
+    },
+  })
+
+  await Instance.provide({
+    directory: tmp.path,
+    init: async () => {
+      Env.set("NANO_GPT_API_KEY", "test-key")
+    },
+    fn: async () => {
+      const providers = await Provider.list()
+      const provider = providers[ProviderID.make("nano-gpt")]
+      expect(provider).toBeDefined()
+      expect(provider.key).toBe("test-key")
+      expect(provider.models["moonshotai/kimi-k2-thinking"]).toBeDefined()
+      expect(calls).toBe(1)
+    },
+  }).finally(() => {
+    globalThis.fetch = prev
+  })
+})
+
+test("nano-gpt discovery adds fetched models", async () => {
+  const prev = globalThis.fetch
+  const urls: string[] = []
+  const headers: unknown[] = []
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    urls.push(url)
+    headers.push(init?.headers)
+
+    return new Response(
+      JSON.stringify({
+        data: [
+          {
+            id: "test/paid",
+            name: "Paid Test",
+            owned_by: "openai",
+            created: 1736966400,
+            subscription: {
+              included: false,
+            },
+            context_length: 1234,
+            max_output_tokens: 456,
+            capabilities: {
+              vision: true,
+              tool_calling: true,
+            },
+            pricing: {
+              prompt: 1,
+              completion: 2,
+            },
+          },
+          {
+            id: "test/sub",
+            name: "Sub Test",
+            category: "reasoning",
+            subscription: {
+              included: true,
+            },
+            context_length: 2345,
+            max_output_tokens: 567,
+            capabilities: {
+              reasoning: true,
+              pdf_upload: true,
+            },
+            pricing: {
+              prompt: 3,
+              completion: 4,
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  }) as unknown as typeof fetch
+
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+        }),
+      )
+    },
+  })
+
+  await Instance.provide({
+    directory: tmp.path,
+    init: async () => {
+      Env.set("NANO_GPT_API_KEY", "test-key")
+    },
+    fn: async () => {
+      const providers = await Provider.list()
+      const provider = providers[ProviderID.make("nano-gpt")]
+      const paid = provider.models["test/paid"]
+      const sub = provider.models["test/sub"]
+
+      expect(provider).toBeDefined()
+      expect(urls).toEqual(["https://nano-gpt.com/api/personalized/v1/models?detailed=true"])
+      expect(headers).toEqual([{ Authorization: "Bearer test-key" }])
+      expect(paid.name).toBe("Paid Test 💰")
+      expect(paid.family).toBe("openai")
+      expect(paid.limit.context).toBe(1234)
+      expect(paid.release_date).toBe("2025-01-15")
+      expect(paid.capabilities.input.image).toBe(true)
+      expect(paid.capabilities.toolcall).toBe(true)
+      expect(sub.name).toBe("Sub Test ✅")
+      expect(sub.family).toBe("reasoning")
+      expect(sub.limit.output).toBe(567)
+      expect(sub.capabilities.reasoning).toBe(true)
+      expect(sub.capabilities.input.pdf).toBe(true)
+    },
+  }).finally(() => {
+    globalThis.fetch = prev
+  })
+})
+
+test("nano-gpt discovery respects blacklist", async () => {
+  const prev = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    return new Response(
+      JSON.stringify({
+        data: [
+          {
+            id: "test/sub",
+            name: "Sub Test",
+            pricing: { prompt: 1, completion: 1 },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  }) as unknown as typeof fetch
+
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          provider: {
+            "nano-gpt": {
+              blacklist: ["test/sub"],
+            },
+          },
+        }),
+      )
+    },
+  })
+
+  await Instance.provide({
+    directory: tmp.path,
+    init: async () => {
+      Env.set("NANO_GPT_API_KEY", "test-key")
+    },
+    fn: async () => {
+      const providers = await Provider.list()
+      expect(providers[ProviderID.make("nano-gpt")].models["test/sub"]).toBeUndefined()
+    },
+  }).finally(() => {
+    globalThis.fetch = prev
+  })
+})
+
+test("nano-gpt config overrides discovered models", async () => {
+  const prev = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    return new Response(
+      JSON.stringify({
+        data: [
+          {
+            id: "test/sub",
+            name: "Sub Test",
+            pricing: { prompt: 1, completion: 1 },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  }) as unknown as typeof fetch
+
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          provider: {
+            "nano-gpt": {
+              models: {
+                "test/sub": {
+                  name: "Alias",
+                  headers: {
+                    "X-Test": "1",
+                  },
+                },
+              },
+            },
+          },
+        }),
+      )
+    },
+  })
+
+  await Instance.provide({
+    directory: tmp.path,
+    init: async () => {
+      Env.set("NANO_GPT_API_KEY", "test-key")
+    },
+    fn: async () => {
+      const providers = await Provider.list()
+      const model = providers[ProviderID.make("nano-gpt")].models["test/sub"]
+      expect(model.name).toBe("Alias")
+      expect(model.headers["X-Test"]).toBe("1")
+    },
+  }).finally(() => {
+    globalThis.fetch = prev
+  })
+})

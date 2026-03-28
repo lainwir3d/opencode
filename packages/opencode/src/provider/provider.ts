@@ -52,6 +52,33 @@ import { ProviderTransform } from "./transform"
 import { Installation } from "../installation"
 import { ModelID, ProviderID } from "./schema"
 
+// Type for nano-gpt API response
+interface NanoGPTModel {
+  id: string
+  name: string
+  created?: number
+  owned_by?: string
+  description?: string
+  category?: string
+  icon_url?: string
+  cost_estimate?: number
+  subscription?: {
+    included?: boolean
+  }
+  context_length?: number
+  max_output_tokens?: number
+  capabilities?: {
+    vision?: boolean
+    reasoning?: boolean
+    tool_calling?: boolean
+    pdf_upload?: boolean
+  }
+  pricing?: {
+    prompt: number
+    completion: number
+  }
+}
+
 export namespace Provider {
   const log = Log.create({ service: "provider" })
 
@@ -147,6 +174,90 @@ export namespace Provider {
 
   function useLanguageModel(sdk: any) {
     return sdk.responses === undefined && sdk.chat === undefined
+  }
+
+  async function getNanoGptKey(input: { id: ProviderID }) {
+    const envKey = Env.get("NANO_GPT_API_KEY")
+    if (envKey) return envKey
+    const auth = await Auth.get(input.id)
+    if (auth?.type === "api") return auth.key
+    return undefined
+  }
+
+  async function discoverNanoGpt(input: { id: ProviderID }): Promise<Record<string, Model>> {
+    const apiKey = await getNanoGptKey(input)
+    if (!apiKey) return {}
+
+    const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` }
+
+    try {
+      log.info("nano-gpt model discovery starting")
+
+      const res = await fetch("https://nano-gpt.com/api/personalized/v1/models?detailed=true", { headers }).catch(() => null)
+
+      const models: Record<string, Model> = {}
+
+      if (res?.ok) {
+        const data = (await res.json()) as { data: NanoGPTModel[] }
+        for (const m of data.data || []) {
+          const tag = m.subscription?.included ? " ✅" : " 💰"
+          models[m.id] = {
+            id: ModelID.make(m.id),
+            providerID: ProviderID.make("nano-gpt"),
+            name: m.name + tag,
+            family: m.category ?? m.owned_by ?? "",
+            api: {
+              id: m.id,
+              url: "https://nano-gpt.com/api/v1",
+              npm: "@ai-sdk/openai-compatible",
+            },
+            status: "active",
+            headers: {},
+            options: {},
+            cost: {
+              input: m.pricing?.prompt ?? 0,
+              output: m.pricing?.completion ?? 0,
+              cache: { read: 0, write: 0 },
+            },
+            limit: {
+              context: m.context_length ?? 128000,
+              output: m.max_output_tokens ?? 8192,
+            },
+            capabilities: {
+              temperature: true,
+              reasoning: m.capabilities?.reasoning ?? false,
+              attachment: m.capabilities?.vision ?? false,
+              toolcall: m.capabilities?.tool_calling ?? false,
+              input: {
+                text: true,
+                audio: false,
+                image: m.capabilities?.vision ?? false,
+                video: false,
+                pdf: m.capabilities?.pdf_upload ?? false,
+              },
+              output: {
+                text: true,
+                audio: false,
+                image: false,
+                video: false,
+                pdf: false,
+              },
+              interleaved: false,
+            },
+            release_date: m.created ? new Date(m.created * 1000).toISOString().slice(0, 10) : "",
+            variants: {},
+          }
+        }
+      }
+
+      log.info("nano-gpt model discovery complete", {
+        count: Object.keys(models).length,
+      })
+      return models
+    } catch (e) {
+      log.warn("nano-gpt model discovery failed", { error: e })
+      return {}
+    }
   }
 
   const CUSTOM_LOADERS: Record<string, CustomLoader> = {
@@ -748,6 +859,15 @@ export namespace Provider {
         },
       }
     },
+    "nano-gpt": async (input) => {
+      const apiKey = await getNanoGptKey(input)
+      return {
+        autoload: !!apiKey,
+        discoverModels() {
+          return discoverNanoGpt(input)
+        },
+      }
+    },
   }
 
   export const Model = z
@@ -945,6 +1065,7 @@ export namespace Provider {
     log.info("init")
 
     const configProviders = Object.entries(config.provider ?? {})
+    const nanoGpt = ProviderID.make("nano-gpt")
 
     function mergeProvider(providerID: ProviderID, provider: Partial<Info>) {
       const existing = providers[providerID]
@@ -957,6 +1078,16 @@ export namespace Provider {
       if (!match) return
       // @ts-expect-error
       providers[providerID] = mergeDeep(match, provider)
+    }
+
+    if (isProviderAllowed(nanoGpt) && database[nanoGpt]) {
+      const result = await CUSTOM_LOADERS["nano-gpt"](database[nanoGpt])
+      if (result.discoverModels) {
+        const discovered = await result.discoverModels()
+        for (const [modelID, model] of Object.entries(discovered)) {
+          database[nanoGpt].models[modelID] = model
+        }
+      }
     }
 
     // extend database from config
